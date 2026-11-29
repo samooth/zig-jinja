@@ -8,12 +8,22 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.16.0
+      - name: Install Zig 0.16.0
+        run: |
+          set -euo pipefail
+          version=0.16.0
+          tarball="zig-x86_64-linux-${version}.tar.xz"
+          expected=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+          curl -fsSL "https://ziglang.org/download/${version}/${tarball}" -o "${RUNNER_TEMP}/${tarball}"
+          echo "${expected}  ${RUNNER_TEMP}/${tarball}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/zig"
+          tar -xJf "${RUNNER_TEMP}/${tarball}" -C "${RUNNER_TEMP}/zig" --strip-components=1
+          echo "${RUNNER_TEMP}/zig" >> "${GITHUB_PATH}"
+
+      - name: Check zig version
+        run: zig version
 
       - name: Check formatting
         run: zig fmt --check build.zig build.zig.zon src tests test_units.zig examples
@@ -28,7 +38,7 @@ jobs:
         run: zig build example
 
       - name: Set up Python for fixture references
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.13"
 
