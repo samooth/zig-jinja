@@ -44,20 +44,20 @@ Para una versión publicada, sustituye `.path` por el tarball del tag y su hash:
 ```zig
 .dependencies = .{
     .jinja = .{
-        .url = "https://github.com/OWNER/zig-jinja/archive/refs/tags/v0.1.0.tar.gz",
-        .hash = "COPIA_AQUI_EL_HASH",
+        .url = "https://github.com/samooth/zig-jinja/archive/refs/tags/v0.1.0.tar.gz",
+        .hash = "jinja-0.1.0-BbVy-B9RAwDQVcpqzrhfuAJP-r_EYjqbYEwpocD3aRIA",
     },
 },
 ```
 
-Tras crear el tag, `zig fetch` calcula el hash y lo añade a tu `build.zig.zon`:
+Para obtener el hash en tu propio proyecto (y añadirlo a tu `build.zig.zon`):
 
 ```sh
-zig fetch --save https://github.com/OWNER/zig-jinja/archive/refs/tags/v0.1.0.tar.gz
+zig fetch --save https://github.com/samooth/zig-jinja/archive/refs/tags/v0.1.0.tar.gz
 ```
 
-Sustituye `OWNER` por el propietario real del repo. Hasta que exista el remoto,
-la dependencia `.path` es la forma soportada.
+La dependencia `.path` de arriba es útil para desarrollar contra un checkout
+local; la versión publicada es la del tarball.
 
 Expón el módulo en `build.zig`:
 
