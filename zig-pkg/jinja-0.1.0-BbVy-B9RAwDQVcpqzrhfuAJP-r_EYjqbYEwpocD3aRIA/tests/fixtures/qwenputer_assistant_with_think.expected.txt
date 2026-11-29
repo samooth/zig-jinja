@@ -1,8 +1,0 @@
-<|im_start|>user
-Hi<|im_end|>
-<|im_start|>assistant
-The answer is 42<|im_end|>
-<|im_start|>user
-Thanks<|im_end|>
-<|im_start|>assistant
-<think>

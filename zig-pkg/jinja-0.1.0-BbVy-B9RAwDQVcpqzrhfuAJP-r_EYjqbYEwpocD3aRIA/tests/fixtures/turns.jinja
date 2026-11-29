@@ -1,1 +1,0 @@
-{% set marker = '<turn>' %}{{ bos_token }}{{ marker }}{% for message in messages %}{{ '\n' ~ message['role'] ~ ': ' ~ message['content'] }}{% endfor %}{% if add_generation_prompt %}{{ '\nassistant:' }}{% else %}{{ eos_token }}{% endif %}

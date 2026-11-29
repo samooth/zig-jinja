@@ -1,7 +1,0 @@
-<s>[[system]]
-You are helpful.
-[/][[user]]
-Hi
-[/][[assistant]]
-Hello!
-[/][[assistant]]
