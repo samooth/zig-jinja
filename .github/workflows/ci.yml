@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.16.0
+
+      - name: Check formatting
+        run: zig fmt --check build.zig build.zig.zon src tests test_units.zig examples
+
+      - name: Unit and parity tests (Debug)
+        run: zig build test --summary all
+
+      - name: Unit and parity tests (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast test --summary all
+
+      - name: Build examples
+        run: zig build example
+
+      - name: Set up Python for fixture references
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Check fixture references against jinja2
+        run: |
+          python3 -m pip install jinja2==3.1.6
+          python3 tools/gen_fixture_refs.py --check

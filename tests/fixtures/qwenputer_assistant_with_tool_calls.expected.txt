@@ -1,0 +1,29 @@
+<|im_start|>user
+Weather in Madrid?<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+<tool_call>
+<function=get_weather>
+<parameter=city>
+Madrid
+</parameter>
+<parameter=days>
+3
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+sunny
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+It is sunny in Madrid.<|im_end|>
+<|im_start|>assistant
+<think>

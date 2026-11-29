@@ -1,0 +1,18 @@
+<|im_start|>user
+Weather in Madrid?<|im_end|>
+<|im_start|>assistant
+<tool_call>
+<function=get_weather>
+<parameter=city>
+Madrid
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+sunny
+</tool_response><|im_end|>
+<|im_start|>user
+And in Paris?<|im_end|>
+<|im_start|>assistant
+<think>
