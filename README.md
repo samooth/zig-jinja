@@ -46,7 +46,7 @@ Para una versión publicada, sustituye `.path` por el tarball del tag y su hash:
 .dependencies = .{
     .jinja = .{
         .url = "https://github.com/samooth/zig-jinja/archive/refs/tags/v0.2.1.tar.gz",
-        .hash = "COPIA_AQUI_EL_HASH",
+        .hash = "jinja-0.2.1-BbVy-B-6BAD8vgVFHWXwNwvplVI4WoRqEGxPxydc2ANd",
     },
 },
 ```
