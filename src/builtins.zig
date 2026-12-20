@@ -7,8 +7,14 @@
 
 const std = @import("std");
 const value = @import("value.zig");
+const esc = @import("escape.zig");
 
 pub const Value = value.Value;
+
+/// Topes de recursos para plantillas hostiles: `range()` y `indent()` con
+/// argumentos enormes no deben poder agotar la memoria.
+const max_range_items: usize = 100_000;
+const max_indent_width: i64 = 1024;
 
 /// Run a Jinja test on a value.
 pub fn runTest(name: []const u8, operand: Value) bool {
@@ -70,6 +76,31 @@ pub fn toJson(allocator: std.mem.Allocator, v: Value) ![]u8 {
     return result.toOwnedSlice(allocator);
 }
 
+fn writeJsonString(allocator: std.mem.Allocator, result: *std.ArrayList(u8), s: []const u8) !void {
+    try result.append(allocator, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try result.appendSlice(allocator, "\\\""),
+            '\\' => try result.appendSlice(allocator, "\\\\"),
+            '\n' => try result.appendSlice(allocator, "\\n"),
+            '\r' => try result.appendSlice(allocator, "\\r"),
+            '\t' => try result.appendSlice(allocator, "\\t"),
+            0x08 => try result.appendSlice(allocator, "\\b"),
+            0x0c => try result.appendSlice(allocator, "\\f"),
+            else => {
+                if (c < 0x20) {
+                    const hex = "0123456789abcdef";
+                    const unicode_esc = [6]u8{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xf] };
+                    try result.appendSlice(allocator, &unicode_esc);
+                } else {
+                    try result.append(allocator, c);
+                }
+            },
+        }
+    }
+    try result.append(allocator, '"');
+}
+
 fn toJsonImpl(allocator: std.mem.Allocator, result: *std.ArrayList(u8), v: Value) !void {
     switch (v) {
         .none, .undefined => try result.appendSlice(allocator, "null"),
@@ -80,24 +111,17 @@ fn toJsonImpl(allocator: std.mem.Allocator, result: *std.ArrayList(u8), v: Value
             try result.appendSlice(allocator, buf);
         },
         .float => |f| {
+            // inf/nan no son JSON válido: se serializan como null.
+            if (!std.math.isFinite(f)) {
+                try result.appendSlice(allocator, "null");
+                return;
+            }
             const buf = try std.fmt.allocPrint(allocator, "{d}", .{f});
             defer allocator.free(buf);
             try result.appendSlice(allocator, buf);
         },
-        .string => |s| {
-            try result.append(allocator, '"');
-            for (s.value) |c| {
-                switch (c) {
-                    '"' => try result.appendSlice(allocator, "\\\""),
-                    '\\' => try result.appendSlice(allocator, "\\\\"),
-                    '\n' => try result.appendSlice(allocator, "\\n"),
-                    '\r' => try result.appendSlice(allocator, "\\r"),
-                    '\t' => try result.appendSlice(allocator, "\\t"),
-                    else => try result.append(allocator, c),
-                }
-            }
-            try result.append(allocator, '"');
-        },
+        .string => |s| try writeJsonString(allocator, result, s.value),
+        .markup => |s| try writeJsonString(allocator, result, s.value),
         .array => |arr| {
             try result.append(allocator, '[');
             for (arr, 0..) |item, i| {
@@ -113,9 +137,8 @@ fn toJsonImpl(allocator: std.mem.Allocator, result: *std.ArrayList(u8), v: Value
             while (it.next()) |entry| {
                 if (!first) try result.append(allocator, ',');
                 first = false;
-                try result.append(allocator, '"');
-                try result.appendSlice(allocator, entry.key_ptr.*);
-                try result.appendSlice(allocator, "\":");
+                try writeJsonString(allocator, result, entry.key_ptr.*);
+                try result.append(allocator, ':');
                 try toJsonImpl(allocator, result, entry.value_ptr.*);
             }
             try result.append(allocator, '}');
@@ -125,7 +148,37 @@ fn toJsonImpl(allocator: std.mem.Allocator, result: *std.ArrayList(u8), v: Value
 
 pub fn applyFilter(allocator: std.mem.Allocator, name: []const u8, args: []const Value) Value {
     if (args.len == 0) return .undefined;
-    const operand = args[0];
+    // Política conservadora: las operaciones de string no propagan la marca de
+    // seguridad; `safe`/`e` las maneja runtime antes de llegar aquí.
+    const operand = args[0].demoteMarkup();
+
+    // xmlattr: construye atributos SGML validando nombres y escapando valores.
+    if (std.mem.eql(u8, name, "xmlattr")) {
+        if (operand != .object) return .undefined;
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        var it = operand.object.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const v = entry.value_ptr.*;
+            if (v == .none or v == .undefined) continue;
+            // Allowlist estricta: sin espacios, /, >, =, comillas...
+            if (!esc.isValidAttrName(key)) return .undefined;
+            // Los event handlers nunca se emiten.
+            if (esc.isEventHandlerName(key)) continue;
+            const raw = valueToString(allocator, v) catch return .undefined;
+            defer allocator.free(raw);
+            const val = esc.escapeAttrQuoted(allocator, raw) catch return .undefined;
+            defer allocator.free(val);
+            out.append(allocator, ' ') catch return .undefined;
+            out.appendSlice(allocator, key) catch return .undefined;
+            out.appendSlice(allocator, "=\"") catch return .undefined;
+            out.appendSlice(allocator, val) catch return .undefined;
+            out.append(allocator, '"') catch return .undefined;
+        }
+        const buf = out.toOwnedSlice(allocator) catch return .undefined;
+        return .{ .markup = .{ .value = buf, .is_input = false } };
+    }
 
     // length / count
     if (std.mem.eql(u8, name, "length") or std.mem.eql(u8, name, "count")) {
@@ -299,7 +352,9 @@ pub fn applyFilter(allocator: std.mem.Allocator, name: []const u8, args: []const
     // indent
     if (std.mem.eql(u8, name, "indent")) {
         if (operand == .string) {
-            const width = if (args.len > 1 and args[1] == .int) @as(usize, @intCast(args[1].int)) else 0;
+            // Negativo → 0; tope para que una plantilla hostil no reserve GiB.
+            const width_i = if (args.len > 1 and args[1] == .int) args[1].int else 0;
+            const width: usize = if (width_i <= 0) 0 else @intCast(@min(width_i, max_indent_width));
             var result = std.ArrayList(u8).empty;
             defer result.deinit(allocator);
             var at_line_start = true;
@@ -332,7 +387,7 @@ pub fn applyFilter(allocator: std.mem.Allocator, name: []const u8, args: []const
             return .{ .int = v };
         }
         if (operand == .int) return operand;
-        if (operand == .float) return .{ .int = @intFromFloat(operand.float) };
+        if (operand == .float) return .{ .int = value.floatToInt(operand.float) };
         if (operand == .bool) return .{ .int = if (operand.bool) 1 else 0 };
         return .{ .int = 0 };
     }
@@ -431,23 +486,23 @@ pub fn applyFilter(allocator: std.mem.Allocator, name: []const u8, args: []const
             const test_name = if (args[2] == .string) args[2].string.value else "";
             var result = std.ArrayList(Value).empty;
             for (operand.array) |item| {
-                if (item == .object) {
-                    if (item.object.get(attr)) |v| {
-                        // Run test
-                        var pass = false;
-                        if (std.mem.eql(u8, test_name, "equalto") or std.mem.eql(u8, test_name, "eq")) {
-                            if (args.len >= 4) pass = valueEqual(v, args[3]);
-                        } else if (std.mem.eql(u8, test_name, "defined")) {
-                            pass = v != .undefined;
-                        } else if (std.mem.eql(u8, test_name, "undefined")) {
-                            pass = v == .undefined;
-                        } else if (std.mem.eql(u8, test_name, "truthy")) {
-                            pass = isTruthy(v);
-                        } else {
-                            pass = isTruthy(v);
-                        }
-                        if (pass) result.append(allocator, item) catch return .undefined;
+                // Misma allowlist que `obj.attr`: dunder nunca, aunque
+                // exista la clave.
+                if (item.getAttr(attr)) |v| {
+                    // Run test
+                    var pass = false;
+                    if (std.mem.eql(u8, test_name, "equalto") or std.mem.eql(u8, test_name, "eq")) {
+                        if (args.len >= 4) pass = valueEqual(v, args[3]);
+                    } else if (std.mem.eql(u8, test_name, "defined")) {
+                        pass = v != .undefined;
+                    } else if (std.mem.eql(u8, test_name, "undefined")) {
+                        pass = v == .undefined;
+                    } else if (std.mem.eql(u8, test_name, "truthy")) {
+                        pass = isTruthy(v);
+                    } else {
+                        pass = isTruthy(v);
                     }
+                    if (pass) result.append(allocator, item) catch return .undefined;
                 }
             }
             const slice = result.toOwnedSlice(allocator) catch return .undefined;
@@ -494,18 +549,11 @@ pub fn applyFilter(allocator: std.mem.Allocator, name: []const u8, args: []const
                     return .{ .array = slice };
                 }
 
-                // Attribute access
+                // Attribute access (misma allowlist que `obj.attr`)
                 var result = std.ArrayList(Value).empty;
                 for (operand.array) |item| {
-                    if (item == .object) {
-                        if (item.object.get(attr_or_filter)) |v| {
-                            result.append(allocator, v) catch return .undefined;
-                        } else {
-                            result.append(allocator, .undefined) catch return .undefined;
-                        }
-                    } else {
-                        result.append(allocator, .undefined) catch return .undefined;
-                    }
+                    const v = item.getAttr(attr_or_filter) orelse Value.undefined;
+                    result.append(allocator, v) catch return .undefined;
                 }
                 const slice = result.toOwnedSlice(allocator) catch return .undefined;
                 return .{ .array = slice };
@@ -553,7 +601,9 @@ pub fn applyFilter(allocator: std.mem.Allocator, name: []const u8, args: []const
     // batch
     if (std.mem.eql(u8, name, "batch")) {
         if (operand == .array) {
-            const size = if (args.len > 1 and args[1] == .int) @as(usize, @intCast(args[1].int)) else 1;
+            const size_i = if (args.len > 1 and args[1] == .int) args[1].int else 1;
+            if (size_i <= 0) return .undefined;
+            const size = std.math.cast(usize, size_i) orelse return .undefined;
             var result = std.ArrayList(Value).empty;
             var i: usize = 0;
             while (i < operand.array.len) {
@@ -624,16 +674,18 @@ pub fn applyFilter(allocator: std.mem.Allocator, name: []const u8, args: []const
         }
         if (step == 0) return .undefined;
         var result = std.ArrayList(Value).empty;
-        if (step > 0) {
-            var i = start;
-            while (i < stop) : (i += step) {
-                result.append(allocator, .{ .int = i }) catch return .undefined;
-            }
-        } else {
-            var i = start;
-            while (i > stop) : (i += step) {
-                result.append(allocator, .{ .int = i }) catch return .undefined;
-            }
+        defer result.deinit(allocator);
+        var count: usize = 0;
+        var i = start;
+        const forward = step > 0;
+        while (if (forward) i < stop else i > stop) {
+            if (count >= max_range_items) return .undefined;
+            result.append(allocator, .{ .int = i }) catch return .undefined;
+            count += 1;
+            // i += step puede desbordar cerca de los extremos de i64.
+            const next = @addWithOverflow(i, step);
+            if (next[1] != 0) break;
+            i = next[0];
         }
         const slice = result.toOwnedSlice(allocator) catch return .undefined;
         return .{ .array = slice };
@@ -654,12 +706,14 @@ fn isTruthy(v: Value) bool {
         .int => |i| i != 0,
         .float => |f| f != 0.0,
         .string => |s| s.value.len > 0,
+        .markup => |s| s.value.len > 0,
         .array => |a| a.len > 0,
         .object => |o| o.count() > 0,
     };
 }
 
 fn valueEqual(a: Value, b: Value) bool {
+    if (a.isStringLike() and b.isStringLike()) return std.mem.eql(u8, a.asString().slice(), b.asString().slice());
     if (a == .int and b == .int) return a.int == b.int;
     if (a == .float and b == .float) return a.float == b.float;
     if (a == .string and b == .string) return std.mem.eql(u8, a.string.value, b.string.value);
@@ -676,6 +730,7 @@ fn valueToString(allocator: std.mem.Allocator, v: Value) ![]u8 {
         .int => |i| try std.fmt.allocPrint(allocator, "{d}", .{i}),
         .float => |f| try std.fmt.allocPrint(allocator, "{d}", .{f}),
         .string => |s| try allocator.dupe(u8, s.value),
+        .markup => |s| try allocator.dupe(u8, s.value),
         .array, .object => try allocator.dupe(u8, ""),
     };
 }

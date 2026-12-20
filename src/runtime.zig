@@ -3,6 +3,10 @@
 //! Executes a parsed AST (from parser.zig) with a given context and produces
 //! the output string. Mirrors `common/jinja/runtime.cpp` from llama.cpp.
 //!
+//! Diseño: intérprete sobre un AST de datos con vocabulario cerrado de nodos
+//! (`parser.Kind`). No hay generación de código, JIT ni compilación a código
+//! nativo: la plantilla nunca se convierte en código ejecutable del host.
+//!
 //! Scope: minimal viable runtime for chat templates. Handles:
 //! - text, expressions, if/for/set, binary/unary ops, member access, calls, filters
 
@@ -11,6 +15,7 @@ const parser = @import("parser.zig");
 const value = @import("value.zig");
 const builtins = @import("builtins.zig");
 const lexer = @import("lexer.zig");
+const esc = @import("escape.zig");
 
 pub const Node = parser.Node;
 pub const Kind = parser.Kind;
@@ -21,6 +26,7 @@ pub const RuntimeError = error{
     TypeMismatch,
     DivisionByZero,
     InvalidOperation,
+    RecursionLimit,
     OutOfMemory,
 };
 
@@ -37,11 +43,22 @@ pub const MacroDef = struct {
 pub const Context = struct {
     allocator: std.mem.Allocator,
     env: std.StringHashMap(Value), // variables
-    globals: std.StringHashMap(Value), // global functions
+    globals: std.StringHashMap(Value), // reservado: render no lo consulta
     macros: std.StringHashMap(MacroDef), // macro definitions
     output: std.ArrayList(u8),
     parent: ?*Context,
     current_time: i64,
+    /// Profundidad de evaluación del AST en este contexto. Acota la recursión
+    /// de `executeNode` (cadenas de miembros/binarias y macros recursivas).
+    eval_depth: usize = 0,
+    /// Identidades (metadata del hashmap) de los objetos creados por
+    /// `namespace()` en este render. Solo esos objetos aceptan la asignación
+    /// de atributos `{% set ns.attr = v %}`, como en Jinja.
+    namespaces: std.ArrayListUnmanaged(*const anyopaque),
+    /// Modo de escapado de la salida (opt-in; por defecto, sin autoescape).
+    autoescape: esc.Autoescape = .off,
+    /// Estado del marcado HTML cuando `autoescape == .html`.
+    html: esc.HtmlContext = .{},
 
     pub fn init(allocator: std.mem.Allocator) Context {
         var ctx = Context{
@@ -52,6 +69,7 @@ pub const Context = struct {
             .output = std.ArrayList(u8).empty,
             .parent = null,
             .current_time = 0,
+            .namespaces = .empty,
         };
         // Built-in constants
         ctx.env.put("true", .{ .bool = true }) catch {};
@@ -69,6 +87,47 @@ pub const Context = struct {
         self.globals.deinit();
         self.macros.deinit();
         self.output.deinit(self.allocator);
+        self.namespaces.deinit(self.allocator);
+    }
+
+    /// Identidad estable de un objeto: su metadata de hashmap. Las copias del
+    /// `Value` comparten la metadata; un `put` que crece el mapa la reasigna y
+    /// el registro se actualiza con `rekeyNamespace`.
+    fn objectIdentity(map: std.StringHashMap(Value)) ?*const anyopaque {
+        const metadata = map.unmanaged.metadata orelse return null;
+        return @ptrCast(metadata);
+    }
+
+    pub fn registerNamespace(self: *Context, map: std.StringHashMap(Value)) !void {
+        // `namespace()` reserva capacidad antes de registrarse, así que la
+        // metadata nunca es null aquí.
+        const identity = objectIdentity(map) orelse return;
+        try self.namespaces.append(self.allocator, identity);
+    }
+
+    pub fn isNamespace(self: *Context, map: std.StringHashMap(Value)) bool {
+        const identity = objectIdentity(map) orelse return false;
+        var scope: ?*Context = self;
+        while (scope) |s| : (scope = s.parent) {
+            for (s.namespaces.items) |known| {
+                if (known == identity) return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn rekeyNamespace(self: *Context, old: *const anyopaque, map: std.StringHashMap(Value)) void {
+        const new = objectIdentity(map) orelse return;
+        if (old == new) return;
+        var scope: ?*Context = self;
+        while (scope) |s| : (scope = s.parent) {
+            for (s.namespaces.items) |*known| {
+                if (known.* == old) {
+                    known.* = new;
+                    return;
+                }
+            }
+        }
     }
 
     pub fn get(self: *const Context, name: []const u8) Value {
@@ -98,10 +157,23 @@ pub const Context = struct {
 
     pub fn appendOutput(self: *Context, s: []const u8) !void {
         try self.output.appendSlice(self.allocator, s);
+        // Marcado de confianza: mantiene el estado del contexto HTML.
+        if (self.autoescape == .html) self.html.feed(s);
+    }
+
+    /// Añade texto ya escapado: es dato inerte, no altera el estado HTML.
+    pub fn appendEscaped(self: *Context, s: []const u8) !void {
+        try self.output.appendSlice(self.allocator, s);
     }
 };
 
 /// Environment: holds filters and tests.
+///
+/// Reservado: `render` NO lo consulta, así que un filtro registrado aquí no
+/// se ejecuta desde una plantilla. Si en el futuro se cablea, cada filtro es
+/// código de confianza del host con sus privilegios completos (el motor no
+/// puede sandboxear un function pointer): no expongas E/S de sistema ni
+/// evaluación dinámica detrás de un filtro accesible por plantillas.
 pub const Environment = struct {
     allocator: std.mem.Allocator,
     filters: std.StringHashMap(*const fn (Value, []Value) Value),
@@ -133,17 +205,19 @@ pub fn execute(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
     return executeNode(allocator, node, ctx);
 }
 
+const max_eval_depth: usize = 256;
+
 fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) RuntimeError!Value {
+    if (ctx.eval_depth >= max_eval_depth) return error.RecursionLimit;
+    ctx.eval_depth += 1;
+    defer ctx.eval_depth -= 1;
     switch (node.kind) {
         .program => {
             for (node.body orelse &.{}) |stmt| {
                 if (isOutputNode(stmt)) {
                     _ = try executeNode(allocator, stmt, ctx);
                 } else {
-                    const val = try executeNode(allocator, stmt, ctx);
-                    const str = try valueToString(allocator, val);
-                    defer allocator.free(str);
-                    try ctx.appendOutput(str);
+                    try emitValue(allocator, ctx, try executeNode(allocator, stmt, ctx));
                 }
             }
             return .none;
@@ -239,10 +313,7 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
                     if (isOutputNode(stmt)) {
                         _ = try executeNode(allocator, stmt, ctx);
                     } else {
-                        const val = try executeNode(allocator, stmt, ctx);
-                        const str = try valueToString(allocator, val);
-                        defer allocator.free(str);
-                        try ctx.appendOutput(str);
+                        try emitValue(allocator, ctx, try executeNode(allocator, stmt, ctx));
                     }
                 }
             } else {
@@ -251,10 +322,7 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
                         if (isOutputNode(stmt)) {
                             _ = try executeNode(allocator, stmt, ctx);
                         } else {
-                            const val = try executeNode(allocator, stmt, ctx);
-                            const str = try valueToString(allocator, val);
-                            defer allocator.free(str);
-                            try ctx.appendOutput(str);
+                            try emitValue(allocator, ctx, try executeNode(allocator, stmt, ctx));
                         }
                     }
                 }
@@ -266,6 +334,9 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
             var child_ctx = Context.init(allocator);
             child_ctx.parent = ctx;
             child_ctx.current_time = ctx.current_time;
+            child_ctx.eval_depth = ctx.eval_depth;
+            child_ctx.autoescape = ctx.autoescape;
+            child_ctx.html = ctx.html;
             defer child_ctx.deinit();
 
             const items = valueToSlice(iterable);
@@ -275,10 +346,7 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
                         if (isOutputNode(stmt)) {
                             _ = try executeNode(allocator, stmt, ctx);
                         } else {
-                            const val = try executeNode(allocator, stmt, ctx);
-                            const str = try valueToString(allocator, val);
-                            defer allocator.free(str);
-                            try ctx.appendOutput(str);
+                            try emitValue(allocator, ctx, try executeNode(allocator, stmt, ctx));
                         }
                     }
                 }
@@ -304,10 +372,7 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
                     if (isOutputNode(stmt)) {
                         _ = try executeNode(allocator, stmt, &child_ctx);
                     } else {
-                        const val = try executeNode(allocator, stmt, &child_ctx);
-                        const str = try valueToString(allocator, val);
-                        defer allocator.free(str);
-                        try child_ctx.appendOutput(str);
+                        try emitValue(allocator, &child_ctx, try executeNode(allocator, stmt, &child_ctx));
                     }
                 }
                 loop_obj.deinit();
@@ -328,6 +393,9 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
                 var cap_ctx = Context.init(allocator);
                 cap_ctx.parent = ctx;
                 cap_ctx.current_time = ctx.current_time;
+                cap_ctx.eval_depth = ctx.eval_depth;
+                cap_ctx.autoescape = ctx.autoescape;
+                cap_ctx.html = ctx.html;
                 defer {
                     cap_ctx.env.deinit();
                     cap_ctx.globals.deinit();
@@ -338,15 +406,12 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
                     if (isOutputNode(stmt)) {
                         _ = try executeNode(allocator, stmt, &cap_ctx);
                     } else {
-                        const val = try executeNode(allocator, stmt, &cap_ctx);
-                        const str = try valueToString(allocator, val);
-                        defer allocator.free(str);
-                        try cap_ctx.appendOutput(str);
+                        try emitValue(allocator, &cap_ctx, try executeNode(allocator, stmt, &cap_ctx));
                     }
                 }
                 const captured = try allocator.dupe(u8, cap_ctx.output.items);
                 if (node.left) |left| {
-                    try assignValue(allocator, left, .{ .string = .{ .value = captured, .is_input = false } }, ctx);
+                    try assignValue(allocator, left, .{ .markup = .{ .value = captured, .is_input = false } }, ctx);
                 }
             }
             return .none;
@@ -419,7 +484,7 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
                             }
                         }
                     }
-                    return callMethod(allocator, obj, method_name, args.items);
+                    return callMethod(allocator, obj.demoteMarkup(), method_name, args.items);
                 }
                 // Direct call: name(...)
                 if (c.kind == .identifier) {
@@ -441,6 +506,9 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
                     // namespace(...)
                     if (std.mem.eql(u8, fname, "namespace")) {
                         var obj = std.StringHashMap(Value).init(allocator);
+                        // Capacidad mínima: la metadata debe existir para que
+                        // `set ns.attr` pueda identificar el namespace.
+                        try obj.ensureTotalCapacity(1);
                         if (node.args) |arg_nodes| {
                             var ai: usize = 0;
                             for (arg_nodes) |arg| {
@@ -455,6 +523,7 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
                                 ai += 1;
                             }
                         }
+                        try ctx.registerNamespace(obj);
                         return .{ .object = obj };
                     }
                     // raise_exception
@@ -542,7 +611,7 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
                 } else if (std.mem.eql(u8, test_name, "none")) {
                     result = operand == .none;
                 } else if (std.mem.eql(u8, test_name, "string")) {
-                    result = operand == .string;
+                    result = operand.isStringLike();
                 } else if (std.mem.eql(u8, test_name, "number")) {
                     result = operand == .int or operand == .float;
                 } else if (std.mem.eql(u8, test_name, "integer")) {
@@ -552,11 +621,11 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
                 } else if (std.mem.eql(u8, test_name, "boolean")) {
                     result = operand == .bool;
                 } else if (std.mem.eql(u8, test_name, "iterable")) {
-                    result = operand == .array or operand == .string or operand == .object;
+                    result = operand == .array or operand.isStringLike() or operand == .object;
                 } else if (std.mem.eql(u8, test_name, "mapping")) {
                     result = operand == .object;
                 } else if (std.mem.eql(u8, test_name, "sequence")) {
-                    result = operand == .array or operand == .string;
+                    result = operand == .array or operand.isStringLike();
                 } else if (std.mem.eql(u8, test_name, "true")) {
                     result = operand == .bool and operand.bool == true;
                 } else if (std.mem.eql(u8, test_name, "false")) {
@@ -609,6 +678,27 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
     }
 }
 
+/// Emite el valor de una expresión según el modo de escapado.
+fn emitValue(allocator: std.mem.Allocator, ctx: *Context, val: Value) RuntimeError!void {
+    if (ctx.autoescape == .off) {
+        const str = try valueToString(allocator, val);
+        defer allocator.free(str);
+        try ctx.appendOutput(str);
+        return;
+    }
+    if (val == .markup) {
+        // Marcado de confianza: se emite tal cual y se sigue su estado.
+        const str = try valueToString(allocator, val);
+        defer allocator.free(str);
+        try ctx.appendOutput(str);
+        return;
+    }
+    const raw = try valueToString(allocator, val);
+    defer allocator.free(raw);
+    const escaped = try ctx.html.escapeValue(allocator, raw);
+    try ctx.appendEscaped(escaped);
+}
+
 fn isTruthy(v: Value) bool {
     return switch (v) {
         .none, .undefined => false,
@@ -616,6 +706,7 @@ fn isTruthy(v: Value) bool {
         .int => |i| i != 0,
         .float => |f| f != 0.0,
         .string => |s| s.value.len > 0,
+        .markup => |s| s.value.len > 0,
         .array => |a| a.len > 0,
         .object => |o| o.count() > 0,
     };
@@ -623,16 +714,72 @@ fn isTruthy(v: Value) bool {
 
 fn negateValue(v: Value) Value {
     return switch (v) {
-        .int => |i| .{ .int = -i },
+        .int => |i| if (i == std.math.minInt(i64))
+            .{ .float = -@as(f64, @floatFromInt(i)) }
+        else
+            .{ .int = -i },
         .float => |f| .{ .float = -f },
         else => .undefined,
     };
 }
 
+fn intAdd(a: i64, b: i64) Value {
+    const r = @addWithOverflow(a, b);
+    if (r[1] != 0) return .{ .float = @as(f64, @floatFromInt(a)) + @as(f64, @floatFromInt(b)) };
+    return .{ .int = r[0] };
+}
+
+fn intSub(a: i64, b: i64) Value {
+    const r = @subWithOverflow(a, b);
+    if (r[1] != 0) return .{ .float = @as(f64, @floatFromInt(a)) - @as(f64, @floatFromInt(b)) };
+    return .{ .int = r[0] };
+}
+
+fn intMul(a: i64, b: i64) Value {
+    const r = @mulWithOverflow(a, b);
+    if (r[1] != 0) return .{ .float = @as(f64, @floatFromInt(a)) * @as(f64, @floatFromInt(b)) };
+    return .{ .int = r[0] };
+}
+
+/// Potencia entera con exponenciación rápida y comprobación de overflow.
+/// (`**` no es alcanzable desde el lexer actual, pero la API debe ser segura.)
+fn intPow(base: i64, exp: i64) Value {
+    if (exp < 0) return .undefined;
+    var result: i64 = 1;
+    var b: i64 = base;
+    var e: u64 = @intCast(exp);
+    while (e > 0) {
+        if ((e & 1) == 1) {
+            const m = @mulWithOverflow(result, b);
+            if (m[1] != 0) return .{ .float = floatPow(base, exp) };
+            result = m[0];
+        }
+        e >>= 1;
+        if (e > 0) {
+            const sq = @mulWithOverflow(b, b);
+            if (sq[1] != 0) return .{ .float = floatPow(base, exp) };
+            b = sq[0];
+        }
+    }
+    return .{ .int = result };
+}
+
+fn floatPow(base: i64, exp: i64) f64 {
+    var result: f64 = 1;
+    var b: f64 = @floatFromInt(base);
+    var e: u64 = @intCast(exp);
+    while (e > 0) {
+        if ((e & 1) == 1) result *= b;
+        e >>= 1;
+        if (e > 0) b *= b;
+    }
+    return result;
+}
+
 fn evalBinary(op: []const u8, left: Value, right: Value) Value {
     // Arithmetic
     if (std.mem.eql(u8, op, "+")) {
-        if (left == .int and right == .int) return .{ .int = left.int + right.int };
+        if (left == .int and right == .int) return intAdd(left.int, right.int);
         if (left == .float or right == .float) {
             const lf: f64 = if (left == .int) @floatFromInt(left.int) else if (left == .float) left.float else 0;
             const rf: f64 = if (right == .int) @floatFromInt(right.int) else if (right == .float) right.float else 0;
@@ -644,13 +791,13 @@ fn evalBinary(op: []const u8, left: Value, right: Value) Value {
         }
     }
     if (std.mem.eql(u8, op, "-")) {
-        if (left == .int and right == .int) return .{ .int = left.int - right.int };
+        if (left == .int and right == .int) return intSub(left.int, right.int);
         const lf: f64 = if (left == .int) @floatFromInt(left.int) else if (left == .float) left.float else 0;
         const rf: f64 = if (right == .int) @floatFromInt(right.int) else if (right == .float) right.float else 0;
         return .{ .float = lf - rf };
     }
     if (std.mem.eql(u8, op, "*")) {
-        if (left == .int and right == .int) return .{ .int = left.int * right.int };
+        if (left == .int and right == .int) return intMul(left.int, right.int);
         const lf: f64 = if (left == .int) @floatFromInt(left.int) else if (left == .float) left.float else 0;
         const rf: f64 = if (right == .int) @floatFromInt(right.int) else if (right == .float) right.float else 0;
         return .{ .float = lf * rf };
@@ -664,27 +811,23 @@ fn evalBinary(op: []const u8, left: Value, right: Value) Value {
     if (std.mem.eql(u8, op, "//")) {
         if (left == .int and right == .int) {
             if (right.int == 0) return .undefined;
+            // minInt / -1 no cabe en i64.
+            if (left.int == std.math.minInt(i64) and right.int == -1) {
+                return .{ .float = -@as(f64, @floatFromInt(left.int)) };
+            }
             return .{ .int = @divTrunc(left.int, right.int) };
         }
     }
     if (std.mem.eql(u8, op, "%")) {
         if (left == .int and right == .int) {
             if (right.int == 0) return .undefined;
+            // minInt % -1 es 0, pero el operador nativo lo trata como overflow.
+            if (left.int == std.math.minInt(i64) and right.int == -1) return .{ .int = 0 };
             return .{ .int = @rem(left.int, right.int) };
         }
     }
     if (std.mem.eql(u8, op, "**")) {
-        if (left == .int and right == .int) {
-            // Simple integer power
-            var result: i64 = 1;
-            const base = left.int;
-            var exp = right.int;
-            if (exp < 0) return .undefined;
-            while (exp > 0) : (exp -= 1) {
-                result *= base;
-            }
-            return .{ .int = result };
-        }
+        if (left == .int and right == .int) return intPow(left.int, right.int);
     }
     // Comparison
     if (std.mem.eql(u8, op, "==")) {
@@ -725,6 +868,7 @@ fn evalBinary(op: []const u8, left: Value, right: Value) Value {
 }
 
 fn valueEqual(a: Value, b: Value) bool {
+    if (a.isStringLike() and b.isStringLike()) return std.mem.eql(u8, a.asString().slice(), b.asString().slice());
     if (a == .int and b == .int) return a.int == b.int;
     if (a == .float and b == .float) return a.float == b.float;
     if (a == .string and b == .string) return std.mem.eql(u8, a.string.value, b.string.value);
@@ -752,22 +896,23 @@ fn compareValues(a: Value, b: Value) i32 {
 }
 
 fn containsValue(container: Value, item: Value) bool {
-    switch (container) {
+    const needle = item.demoteMarkup();
+    switch (container.demoteMarkup()) {
         .array => |arr| {
             for (arr) |v| {
-                if (valueEqual(v, item)) return true;
+                if (valueEqual(v, needle)) return true;
             }
             return false;
         },
         .string => |s| {
-            if (item == .string) {
-                return std.mem.indexOf(u8, s.value, item.string.value) != null;
+            if (needle == .string) {
+                return std.mem.indexOf(u8, s.value, needle.string.value) != null;
             }
             return false;
         },
         .object => |o| {
-            if (item == .string) {
-                return o.contains(item.string.value);
+            if (needle == .string) {
+                return o.contains(needle.string.value);
             }
             return false;
         },
@@ -788,25 +933,9 @@ fn valueToSlice(v: Value) []const Value {
 }
 
 fn getAttribute(obj: Value, name: []const u8) Value {
-    switch (obj) {
-        .object => |o| {
-            if (o.get(name)) |v| return v;
-            return .undefined;
-        },
-        .array => |a| {
-            if (std.mem.eql(u8, name, "length") or std.mem.eql(u8, name, "__len__")) {
-                return .{ .int = @intCast(a.len) };
-            }
-            return .undefined;
-        },
-        .string => |s| {
-            if (std.mem.eql(u8, name, "length") or std.mem.eql(u8, name, "__len__")) {
-                return .{ .int = @intCast(s.value.len) };
-            }
-            return .undefined;
-        },
-        else => return .undefined,
-    }
+    // Allowlist única en value.Value.getAttr (dunder nunca, claves propias,
+    // `length`). Aquí solo se normaliza el resultado.
+    return obj.getAttr(name) orelse .undefined;
 }
 
 fn valueToString(allocator: std.mem.Allocator, v: Value) ![]u8 {
@@ -816,9 +945,13 @@ fn valueToString(allocator: std.mem.Allocator, v: Value) ![]u8 {
         .int => |i| try std.fmt.allocPrint(allocator, "{d}", .{i}),
         .float => |f| try std.fmt.allocPrint(allocator, "{d}", .{f}),
         .string => |s| try allocator.dupe(u8, s.value),
+        .markup => |s| try allocator.dupe(u8, s.value),
         .array, .object => try allocator.dupe(u8, ""),
     };
 }
+
+/// Nombres tipo `__class__`: nunca se asignan ni se invocan desde una plantilla.
+const isDunderName = value.isDunderName;
 
 fn assignValue(allocator: std.mem.Allocator, target: *Node, val: Value, ctx: *Context) RuntimeError!void {
     switch (target.kind) {
@@ -828,7 +961,9 @@ fn assignValue(allocator: std.mem.Allocator, target: *Node, val: Value, ctx: *Co
             }
         },
         .member => {
-            // ns.attr = val  -> mutate the object in-place
+            // ns.attr = val -> solo sobre objetos creados por `namespace()`,
+            // igual que Jinja. Sin esto una plantilla podría mutar objetos
+            // del host (y dejar valores apuntando a la arena del render).
             const obj_node = target.object orelse return;
             if (obj_node.kind == .identifier) {
                 const obj_name = obj_node.name orelse return;
@@ -836,9 +971,11 @@ fn assignValue(allocator: std.mem.Allocator, target: *Node, val: Value, ctx: *Co
                     if (obj_ptr.* == .object) {
                         if (target.property) |prop| {
                             const pname = prop.name orelse prop.str orelse "";
-                            if (pname.len > 0) {
-                                try obj_ptr.object.put(pname, val);
-                            }
+                            if (pname.len == 0 or isDunderName(pname)) return;
+                            if (!ctx.isNamespace(obj_ptr.object)) return error.InvalidOperation;
+                            const old_identity = Context.objectIdentity(obj_ptr.object);
+                            try obj_ptr.object.put(pname, val);
+                            if (old_identity) |old| ctx.rekeyNamespace(old, obj_ptr.object);
                         }
                     }
                 }
@@ -907,6 +1044,10 @@ fn callMacro(allocator: std.mem.Allocator, macro_def: MacroDef, arg_nodes: []con
     var macro_ctx = Context.init(allocator);
     macro_ctx.parent = caller_ctx;
     macro_ctx.current_time = caller_ctx.current_time;
+    macro_ctx.autoescape = caller_ctx.autoescape;
+    // Hereda la profundidad: una macro que se llama a sí misma agota el
+    // límite en vez de desbordar la pila.
+    macro_ctx.eval_depth = caller_ctx.eval_depth;
     defer {
         macro_ctx.env.deinit();
         macro_ctx.globals.deinit();
@@ -972,17 +1113,17 @@ fn callMacro(allocator: std.mem.Allocator, macro_def: MacroDef, arg_nodes: []con
         if (isOutputNode(stmt)) {
             _ = try executeNode(allocator, stmt, &macro_ctx);
         } else {
-            const val = try executeNode(allocator, stmt, &macro_ctx);
-            const str = try valueToString(allocator, val);
-            defer allocator.free(str);
-            try macro_ctx.appendOutput(str);
+            try emitValue(allocator, &macro_ctx, try executeNode(allocator, stmt, &macro_ctx));
         }
     }
     const captured = try allocator.dupe(u8, macro_ctx.output.items);
-    return .{ .string = .{ .value = captured, .is_input = false } };
+    return .{ .markup = .{ .value = captured, .is_input = false } };
 }
 
 fn callMethod(allocator: std.mem.Allocator, obj: Value, method: []const u8, args: []const Value) RuntimeError!Value {
+    // Defensa en profundidad: la allowlist de abajo ya es cerrada, pero un
+    // dunder no debe llegar ni siquiera a compararse.
+    if (isDunderName(method)) return .undefined;
     if (obj == .string) {
         const s = obj.string.value;
         if (std.mem.eql(u8, method, "startswith")) {
@@ -1149,6 +1290,7 @@ fn callMethod(allocator: std.mem.Allocator, obj: Value, method: []const u8, args
 }
 
 fn getSubscript(obj: Value, key: Value) Value {
+    if (obj == .markup) return getSubscript(.{ .string = obj.markup }, key);
     switch (obj) {
         .array => |a| {
             if (key == .int) {
@@ -1188,6 +1330,9 @@ fn evalSlice(allocator: std.mem.Allocator, obj: Value, slice_node: *Node, ctx: *
         if (sv == .int) step = sv.int else if (sv != .undefined and sv != .none) step = 1;
     }
     if (step == 0) return .{ .array = &.{} };
+    // |step| > len visita los mismos índices que |step| = len, y así
+    // `i += step` no puede desbordar i64.
+    if (len_i > 0) step = std.math.clamp(step, -len_i, len_i);
 
     var start: i64 = if (step > 0) 0 else len_i - 1;
     var stop: i64 = if (step > 0) len_i else -len_i - 1;
@@ -1249,20 +1394,30 @@ fn evalSlice(allocator: std.mem.Allocator, obj: Value, slice_node: *Node, ctx: *
 
 fn applyFilterOrBuiltin(allocator: std.mem.Allocator, name: []const u8, args: []const Value, ctx: *Context) RuntimeError!Value {
     _ = ctx;
-    // safe filter: no-op (marks as safe in Jinja, we don't have autoescape)
+    // safe: marca la cadena como segura (tipo `markup`, no un flag).
     if (std.mem.eql(u8, name, "safe")) {
-        if (args.len > 0) return args[0];
-        return .undefined;
+        if (args.len == 0) return .undefined;
+        if (args[0] == .markup) return args[0];
+        const raw = try valueToString(allocator, args[0]);
+        return .{ .markup = .{ .value = raw, .is_input = false } };
     }
-    // e filter (escape) - basic
+    // e/escape: escapa HTML y devuelve markup (idempotente sobre markup).
     if (std.mem.eql(u8, name, "e") or std.mem.eql(u8, name, "escape")) {
-        if (args.len > 0) return args[0];
-        return .undefined;
+        if (args.len == 0) return .undefined;
+        if (args[0] == .markup) return args[0];
+        const raw = try valueToString(allocator, args[0]);
+        defer allocator.free(raw);
+        const bytes = try esc.escapeHtml(allocator, raw);
+        return .{ .markup = .{ .value = bytes, .is_input = false } };
     }
     return builtins.applyFilter(allocator, name, args);
 }
 
 /// Render a template to a string.
+///
+/// `source` es la plantilla (código de confianza). Los datos no confiables
+/// van en `ctx` como valores: el motor los imprime literales y nunca los
+/// interpreta como plantilla ni re-evalúa la salida.
 pub fn render(allocator: std.mem.Allocator, source: []const u8, ctx: *Context) ![]const u8 {
     var parse_result = try parser.parse(allocator, source);
     defer parse_result.deinit();
@@ -1271,6 +1426,9 @@ pub fn render(allocator: std.mem.Allocator, source: []const u8, ctx: *Context) !
 
 /// Render a pre-parsed AST into `ctx` and return the output string.
 /// The caller owns the returned slice. `ctx.output` is cleared before rendering.
+/// Las variables y macros creadas por la plantilla viven en un scope hijo:
+/// `ctx` no se contamina entre renders (igual que Jinja, que crea un contexto
+/// por render).
 pub fn renderAst(allocator: std.mem.Allocator, root: *Node, ctx: *Context) ![]const u8 {
     ctx.output.clearRetainingCapacity();
     // El dag de evaluación produce strings temporales (concatenaciones,
@@ -1281,8 +1439,16 @@ pub fn renderAst(allocator: std.mem.Allocator, root: *Node, ctx: *Context) ![]co
     // allocator del llamador, que es el único dueño de lo que se devuelve.
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    _ = try executeNode(arena.allocator(), root, ctx);
-    return try allocator.dupe(u8, ctx.output.items);
+    var scope = Context.init(allocator);
+    scope.parent = ctx;
+    scope.current_time = ctx.current_time;
+    // El modo de escapado es configuración del render; el estado HTML
+    // empieza limpio en cada plantilla.
+    scope.autoescape = ctx.autoescape;
+    defer scope.deinit();
+    _ = try executeNode(arena.allocator(), root, &scope);
+    try ctx.output.appendSlice(allocator, scope.output.items);
+    return try allocator.dupe(u8, scope.output.items);
 }
 
 test "runtime: basic text" {

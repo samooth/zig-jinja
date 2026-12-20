@@ -8,3 +8,4 @@ pub const parser = @import("parser.zig");
 pub const value = @import("value.zig");
 pub const runtime = @import("runtime.zig");
 pub const builtins = @import("builtins.zig");
+pub const escape = @import("escape.zig");

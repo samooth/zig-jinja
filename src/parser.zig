@@ -81,73 +81,32 @@ pub const Node = struct {
 pub const ParseResult = struct {
     root: *Node,
     allocator: std.mem.Allocator,
+    /// Arena dueña del AST completo. El allocator vive en el heap para que
+    /// `allocator` siga siendo válido aunque el ParseResult se mueva.
+    arena: *std.heap.ArenaAllocator,
     pub fn deinit(self: *ParseResult) void {
-        freeNode(self.allocator, self.root);
+        self.arena.deinit();
+        self.arena.child_allocator.destroy(self.arena);
     }
 };
-
-fn freeNode(alloc: std.mem.Allocator, node: ?*Node) void {
-    if (node == null) return;
-    const n = node.?;
-    if (n.body) |b| {
-        for (b) |c| freeNode(alloc, c);
-        alloc.free(b);
-    }
-    if (n.alternate) |b| {
-        for (b) |c| freeNode(alloc, c);
-        alloc.free(b);
-    }
-    if (n.default_block) |b| {
-        for (b) |c| freeNode(alloc, c);
-        alloc.free(b);
-    }
-    if (n.args) |b| {
-        for (b) |c| freeNode(alloc, c);
-        alloc.free(b);
-    }
-    if (n.caller_args) |b| {
-        for (b) |c| freeNode(alloc, c);
-        alloc.free(b);
-    }
-    if (n.values) |b| {
-        for (b) |c| freeNode(alloc, c);
-        alloc.free(b);
-    }
-    if (n.pair_keys) |b| {
-        for (b) |c| freeNode(alloc, c);
-        alloc.free(b);
-    }
-    if (n.pair_vals) |b| {
-        for (b) |c| freeNode(alloc, c);
-        alloc.free(b);
-    }
-    freeNode(alloc, n.expr);
-    freeNode(alloc, n.left);
-    freeNode(alloc, n.right);
-    freeNode(alloc, n.test_expr_child);
-    freeNode(alloc, n.false_expr);
-    freeNode(alloc, n.callee);
-    freeNode(alloc, n.filter);
-    freeNode(alloc, n.operand);
-    freeNode(alloc, n.object);
-    freeNode(alloc, n.property);
-    freeNode(alloc, n.loopvar);
-    freeNode(alloc, n.iterable);
-    freeNode(alloc, n.slice_start);
-    freeNode(alloc, n.slice_stop);
-    freeNode(alloc, n.slice_step);
-    freeNode(alloc, n.key);
-    freeNode(alloc, n.value);
-    if (n.str) |s| if (s.len > 0) alloc.free(s);
-    if (n.name) |s| if (s.len > 0) alloc.free(s);
-    if (n.op) |t| if (t.value.len > 0) alloc.free(t.value);
-    alloc.destroy(n);
-}
 
 const Parser = struct {
     tokens: []const Token,
     current: usize = 0,
     allocator: std.mem.Allocator,
+    depth: usize = 0,
+
+    /// Cota de anidamiento del parser: evita desbordar la pila con entradas
+    /// hostiles (`((((...`, `----...`, `{% if %}` anidados, `f()()()`...).
+    const max_depth: usize = 512;
+
+    fn enter(self: *Parser) !void {
+        if (self.depth >= max_depth) return error.RecursionLimit;
+        self.depth += 1;
+    }
+    fn leave(self: *Parser) void {
+        self.depth -= 1;
+    }
 
     fn peek(self: *const Parser, offset: usize) Token {
         if (self.current + offset >= self.tokens.len) {
@@ -212,6 +171,8 @@ const Parser = struct {
     }
 
     fn parseAny(self: *Parser) anyerror!*Node {
+        try self.enter();
+        defer self.leave();
         switch (self.peek(0).t) {
             .comment => {
                 const t = try self.next();
@@ -330,6 +291,8 @@ const Parser = struct {
     }
 
     fn parseIf(self: *Parser, start_pos: usize) anyerror!*Node {
+        try self.enter();
+        defer self.leave();
         const test_expr = try self.parseExpression();
         _ = try self.expect(.close_statement, "Expected %}");
         var body = std.ArrayList(*Node).empty;
@@ -492,10 +455,14 @@ const Parser = struct {
     }
 
     fn parseExpression(self: *Parser) anyerror!*Node {
+        try self.enter();
+        defer self.leave();
         return self.parseIfExpression();
     }
 
     fn parseIfExpression(self: *Parser) anyerror!*Node {
+        try self.enter();
+        defer self.leave();
         const a = try self.parseLogicalOr();
         if (self.isIdent("if")) {
             const start_pos = self.current;
@@ -555,6 +522,8 @@ const Parser = struct {
     }
 
     fn parseLogicalNegation(self: *Parser) anyerror!*Node {
+        try self.enter();
+        defer self.leave();
         if (self.is(.unary_operator) or (self.is(.additive_binary_operator) and (std.mem.eql(u8, self.peek(0).value, "-") or std.mem.eql(u8, self.peek(0).value, "+")))) {
             const sp = self.current;
             const op = try self.next();
@@ -697,6 +666,8 @@ const Parser = struct {
     }
 
     fn parseCallExpression(self: *Parser, callee: *Node) anyerror!*Node {
+        try self.enter();
+        defer self.leave();
         const sp = self.current;
         const expr = try self.newNode(.call);
         self.setPos(expr, sp);
@@ -881,15 +852,27 @@ const Parser = struct {
 };
 
 pub fn parseTokens(allocator: std.mem.Allocator, tokens: []const Token) !ParseResult {
-    var p = Parser{ .tokens = tokens, .allocator = allocator };
+    // Arena en el heap: el `Allocator` que devuelve `arena.allocator()` apunta
+    // a la propia arena, así que esta no puede moverse. Un error de parseo
+    // libera el AST parcial en el `errdefer` en vez de filtrarlo.
+    const arena = try allocator.create(std.heap.ArenaAllocator);
+    arena.* = std.heap.ArenaAllocator.init(allocator);
+    errdefer {
+        arena.deinit();
+        allocator.destroy(arena);
+    }
+    var p = Parser{ .tokens = tokens, .allocator = arena.allocator() };
     const root = try p.parse();
-    return .{ .root = root, .allocator = allocator };
+    return .{ .root = root, .allocator = arena.allocator(), .arena = arena };
 }
 
 pub fn parseFromLexer(allocator: std.mem.Allocator, lr: LexerResult) !ParseResult {
     return parseTokens(allocator, lr.tokens);
 }
 
+/// `source` es la plantilla: CÓDIGO de confianza. La entrada del usuario no
+/// debe concatenarse aquí; va en el `Context` del render como valor (ver
+/// `runtime.render`), de donde nunca se reinterpreta como plantilla.
 pub fn parse(allocator: std.mem.Allocator, source: []const u8) !ParseResult {
     var lr = try lexer.tokenize(allocator, source);
     defer lr.deinit();
@@ -936,12 +919,37 @@ test "parser: set statement" {
     try std.testing.expectEqual(Kind.set_stmt, r.root.body.?[0].kind);
 }
 
+test "parser: vocabulario de nodos cerrado (revisar si cambia)" {
+    // El AST es la superficie de auditoría del intérprete: cualquier nodo
+    // nuevo debe pasar por este test y por una revisión de qué puede ejecutar.
+    const expected = [_][]const u8{
+        "program",     "text",       "comment",       "identifier", "integer",
+        "float",       "string",     "array",         "object",     "unary",
+        "binary",      "ternary",    "select_expr",   "test_expr",  "filter_expr",
+        "call",        "member",     "slice",         "spread",     "keyword_arg",
+        "tuple",       "blank",      "if_stmt",       "for_stmt",   "set_stmt",
+        "macro_stmt",  "break_stmt", "continue_stmt", "noop",       "call_stmt",
+        "filter_stmt",
+    };
+    const kinds = std.meta.tags(Kind);
+    try std.testing.expectEqual(expected.len, kinds.len);
+    for (kinds, expected) |k, name| {
+        try std.testing.expectEqualStrings(name, @tagName(k));
+    }
+}
+
 test "parser: real template" {
     const allocator = std.testing.allocator;
     const src = "{% if tools %}\n{% for tool in tools %}\n{{ tool.name }}\n{% endfor %}\n{% endif %}";
     var r = try parse(allocator, src);
     defer r.deinit();
     try std.testing.expect(r.root.body.?.len > 0);
+}
+
+test "parser: error de parseo no filtra el AST parcial" {
+    // testing.allocator falla el test si queda una sola asignación viva.
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.UnexpectedToken, parse(allocator, "{{ 1 + }}"));
 }
 
 test "parser: real chat template (Qwenputer)" {

@@ -14,10 +14,11 @@ idéntico al del proyecto original; aquí solo cambia el empaquetado.
 | --- | --- |
 | `src/lexer.zig` | Tokenización: texto, `{{ ... }}`, `{% ... %}`, `{# ... #}`, literales y operadores. Maneja marcadores de recorte (`{%-`, `-%}`). |
 | `src/parser.zig` | AST y parser de expresiones y sentencias. |
-| `src/value.zig` | Sistema de tipos dinámico (`none`, `undefined`, `bool`, `int`, `float`, `string`, `array`, `object`) con *input marking* para seguridad ante inyección de tokens. |
+| `src/value.zig` | Sistema de tipos dinámico (`none`, `undefined`, `bool`, `int`, `float`, `string`, `markup`, `array`, `object`) con *input marking* para seguridad ante inyección de tokens. |
 | `src/runtime.zig` | Contexto, entorno y ejecución del AST: `if/elif/else`, `for/else`, `set`, macros, llamadas, miembros y operadores. |
-| `src/builtins.zig` | Filtros, tests y funciones globales (priorizados para chat templates). |
-| `src/root.zig` | Re-exportación de los cinco submódulos. |
+| `src/builtins.zig` | Filtros, tests y funciones globales (priorizados para chat templates), incluido `xmlattr`. |
+| `src/escape.zig` | Escapado por contexto HTML (texto, atributo, URL, JS, CSS, comentario) y máquina de estados del marcado; modo opt-in. |
+| `src/root.zig` | Re-exportación de los seis submódulos. |
 
 El lexer no copia cada token: `Token.value` es una vista sobre el único buffer
 de `LexerResult.source` (salvo las cadenas con escapes, que viven en su arena).
@@ -44,8 +45,8 @@ Para una versión publicada, sustituye `.path` por el tarball del tag y su hash:
 ```zig
 .dependencies = .{
     .jinja = .{
-        .url = "https://github.com/samooth/zig-jinja/archive/refs/tags/v0.1.0.tar.gz",
-        .hash = "jinja-0.1.0-BbVy-B9RAwDQVcpqzrhfuAJP-r_EYjqbYEwpocD3aRIA",
+        .url = "https://github.com/samooth/zig-jinja/archive/refs/tags/v0.2.0.tar.gz",
+        .hash = "COPIA_AQUI_EL_HASH",
     },
 },
 ```
@@ -53,7 +54,7 @@ Para una versión publicada, sustituye `.path` por el tarball del tag y su hash:
 Para obtener el hash en tu propio proyecto (y añadirlo a tu `build.zig.zon`):
 
 ```sh
-zig fetch --save https://github.com/samooth/zig-jinja/archive/refs/tags/v0.1.0.tar.gz
+zig fetch --save https://github.com/samooth/zig-jinja/archive/refs/tags/v0.2.0.tar.gz
 ```
 
 La dependencia `.path` de arriba es útil para desarrollar contra un checkout
@@ -109,6 +110,13 @@ defer allocator.free(out);
 `renderAst` libera los temporales de la evaluación con una arena por render;
 solo la cadena devuelta pertenece al `allocator` del llamador.
 
+El autoescape HTML es **opt-in** (por defecto la salida no se escapa, que es lo
+correcto para chat templates):
+
+```zig
+ctx.autoescape = .html; // escapa por contexto: texto, atributo, URL, script, style
+```
+
 ## API
 
 ```zig
@@ -119,6 +127,7 @@ jinja.parser;   // parse, parseTokens, Node, Kind, ParseResult...
 jinja.value;    // Value, JinjaString, Part, operadores...
 jinja.runtime;  // Context, Environment, render, renderAst, execute...
 jinja.builtins; // applyFilter, runTest...
+jinja.escape;   // Autoescape, HtmlContext, escapeHtml, sanitizeUrl...
 ```
 
 ## Ejemplos
@@ -132,21 +141,80 @@ zig build run-chat     # render de un chat template minimalista
 Ambos ejemplos se compilan en CI, así que los fragmentos de este README no
 pueden romperse sin que la suite lo detecte.
 
+## Seguridad
+
+El motor no expone capacidades del intérprete anfitrión:
+
+- `Value` no puede representar funciones ni referencias al host: solo datos.
+- La resolución de atributos está cerrada: claves propias de los objetos y
+  `length` de arrays y cadenas. No hay filtro `attr` ni acceso dinámico a
+  atributos.
+- `{% set ns.attr = v %}` solo se permite sobre objetos creados por
+  `namespace()` (como en Jinja); los nombres dunder se ignoran.
+- Cada `render` se ejecuta en un scope hijo: las variables y macros de la
+  plantilla no contaminan el `Context` del llamador.
+- Una sola puerta de acceso: `Value.getAttr` decide qué se puede leer (claves
+  propias de objetos, `length`). Ningún dunder se resuelve, ni `__len__`, y los
+  métodos invocables son una lista fija; el parser no resuelve atributos.
+- Autoescape HTML opt-in (`ctx.autoescape = .html`) consciente del contexto:
+  texto, atributo (con y sin comillas), `href`/`src` (bloquea `javascript:`,
+  `data:`...), `<script>`, `<style>`, comentarios y nombres de atributo
+  generados. `markup` es un tipo propio del sistema de valores (no un flag) y
+  solo lo producen `safe`/`e`, la captura de `set` y la salida de macros.
+- `xmlattr` valida los nombres de atributo (allowlist) y nunca emite event
+  handlers; los valores se escapan como atributos.
+- No hay cargador de plantillas: `include`, `import` y `extends` se rechazan
+  en el parser y el motor no accede al sistema de ficheros. Si se añade un
+  loader, debe resolver contra una raíz fija con normalización, rechazar rutas
+  absolutas, `..` y enlaces que escapen de la raíz, y no derivar código ni
+  ficheros intermedios de nombres de plantilla.
+- No hay caché de bytecode ni ficheros temporales: el AST vive en memoria en
+  una arena por parseo. Si se persiste una caché, la clave debe incluir versión
+  del motor, modo de autoescape, configuración de sandbox y hash de
+  contenido/entorno; y el fichero debe crearse en un directorio privado con
+  permisos restrictivos y escritura atómica.
+- `Environment` (filtros/tests) no está cableado a `render`: ninguna función
+  registrada por el host se ejecuta desde una plantilla. Si se cablea, los
+  filtros son código de confianza del host con todos sus privilegios: no deben
+  exponer E/S de sistema ni evaluación dinámica.
+- El motor es un intérprete sobre un AST de datos con vocabulario cerrado de
+  nodos (`parser.Kind`), sin generación de código, JIT ni compilación a código
+  nativo: la plantilla nunca se convierte en código del host. Si alguna vez se
+  compila a código nativo, la ejecución debe aislarse (proceso/worker sin
+  acceso a módulos internos) y el compilador tratarse como privilegiado.
+
+Los objetos que el host introduce en el contexto son de su confianza: el motor
+los trata como datos y no los muta. `tests/security.zig` fija estas
+invariantes con los payloads clásicos de escape de Jinja/Python.
+
+La plantilla es **código de confianza**: `render`/`parse` reciben el source de la
+plantilla, y la entrada del usuario va en el `Context` como valores. El motor
+imprime esos valores literales: nunca los interpreta como plantilla ni
+re-evalúa el texto que produce el render.
+
+Ante plantillas hostiles el motor tampoco hace panic: la aritmética entera
+comprueba overflow, los casts de float/enteros están guardados, el anidamiento
+y la recursión de macros tienen cota, y `range()`/`indent()` tienen topes de
+recursos (`tests/robustness.zig`).
+
 ## Tests
 
 ```sh
-zig build test                                      # Debug: 53/53
+zig build test                                      # Debug: 100/100
 zig build -Doptimize=ReleaseFast test                # optimizado
 zig fmt --check src tests test_units.zig build.zig   # formato
 ```
 
-La suite es **completamente autocontenida: 53 tests, 0 omitidos**. Un único
+La suite es **completamente autocontenida: 100 tests, 0 omitidos**. Un único
 binario (`test_units.zig`) recoge los tests inline de los cinco ficheros del
-motor; otros tres consumen el módulo público como lo haría un proyecto externo:
+motor; otros cuatro consumen el módulo público como lo haría un proyecto externo:
 
 - `tests/smoke.zig` — API pública.
 - `tests/fixtures_test.zig` — tres plantillas propias contra referencias de `jinja2`.
 - `tests/parity.zig` — los 7 casos del oráculo Qwenputer (incluye tool calls y `<think>`).
+- `tests/security.zig` — frontera de objetos/atributos y anti-SSTI.
+- `tests/robustness.zig` — entradas hostiles: overflow, casts, profundidad y recursos.
+- `tests/escaping.zig` — autoescape HTML opt-in, `markup` y `xmlattr`.
 
 Las plantillas y referencias están embebidas con `@embedFile` en
 `tests/fixtures/`; no hay rutas absolutas ni tests que se omitan. Origen y

@@ -16,4 +16,5 @@ test {
     _ = @import("src/value.zig");
     _ = @import("src/runtime.zig");
     _ = @import("src/builtins.zig");
+    _ = @import("src/escape.zig");
 }

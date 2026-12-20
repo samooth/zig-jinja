@@ -35,6 +35,9 @@ pub fn build(b: *std.Build) void {
         "tests/smoke.zig",
         "tests/parity.zig",
         "tests/fixtures_test.zig",
+        "tests/security.zig",
+        "tests/robustness.zig",
+        "tests/escaping.zig",
     };
     for (consumer_tests) |path| {
         const t = b.addTest(.{

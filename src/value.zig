@@ -148,6 +148,11 @@ pub const Value = union(enum) {
     int: i64,
     float: f64,
     string: JinjaString,
+    /// Cadena marcada como segura (el `Markup` de Jinja): se emite sin
+    /// escapar cuando el autoescape está activo. Es un tipo distinto de
+    /// `string`, no un flag: solo lo produce un constructor explícito o los
+    /// filtros `safe`/`e`, nunca datos de plantilla.
+    markup: JinjaString,
     array: []Value,
     object: std.StringHashMap(Value),
 
@@ -172,6 +177,12 @@ pub const Value = union(enum) {
     }
     pub fn initStringSlice(s: []const u8) Value {
         return .{ .string = JinjaString.fromSlice(s) };
+    }
+    pub fn initMarkup(s: JinjaString) Value {
+        return .{ .markup = s };
+    }
+    pub fn initMarkupSlice(s: []const u8) Value {
+        return .{ .markup = JinjaString.fromSlice(s) };
     }
     pub fn initArray(items: []Value) Value {
         return .{ .array = items };
@@ -201,6 +212,9 @@ pub const Value = union(enum) {
     }
     pub fn fromStringSlice(s: []const u8) Value {
         return .{ .string = JinjaString.fromSlice(s) };
+    }
+    pub fn fromMarkup(s: []const u8) Value {
+        return .{ .markup = JinjaString.fromSlice(s) };
     }
     pub fn fromSlice(s: []const u8) Value {
         return Value.fromStringSlice(s);
@@ -243,6 +257,19 @@ pub const Value = union(enum) {
     pub fn isString(self: Value) bool {
         return self == .string;
     }
+    /// Cadena marcada como segura (tipo propio, no un flag).
+    pub fn isMarkup(self: Value) bool {
+        return self == .markup;
+    }
+    /// Texto en cualquiera de sus dos formas: plana o segura.
+    pub fn isStringLike(self: Value) bool {
+        return self == .string or self == .markup;
+    }
+    /// Degrada markup a string plano: las operaciones de string no propagan
+    /// la marca de seguridad (política conservadora).
+    pub fn demoteMarkup(self: Value) Value {
+        return if (self == .markup) Value.initString(self.markup) else self;
+    }
     pub fn isArray(self: Value) bool {
         return self == .array;
     }
@@ -253,13 +280,13 @@ pub const Value = union(enum) {
         return self == .int or self == .float or self == .bool;
     }
     pub fn isIterable(self: Value) bool {
-        return self == .array or self == .object or self == .string;
+        return self == .array or self == .object or self.isStringLike();
     }
     pub fn isMapping(self: Value) bool {
         return self == .object;
     }
     pub fn isSequence(self: Value) bool {
-        return self == .array or self == .string;
+        return self == .array or self.isStringLike();
     }
 
     // snake_case aliases
@@ -280,6 +307,12 @@ pub const Value = union(enum) {
     }
     pub fn is_string(self: Value) bool {
         return self.isString();
+    }
+    pub fn is_markup(self: Value) bool {
+        return self.isMarkup();
+    }
+    pub fn is_string_like(self: Value) bool {
+        return self.isStringLike();
     }
     pub fn is_array(self: Value) bool {
         return self.isArray();
@@ -308,6 +341,7 @@ pub const Value = union(enum) {
             .int => "Integer",
             .float => "Float",
             .string => "String",
+            .markup => "Markup",
             .array => "Array",
             .object => "Object",
         };
@@ -345,6 +379,7 @@ pub const Value = union(enum) {
             .int => |i| i != 0,
             .float => |f| f != 0.0,
             .string => |s| s.length() > 0,
+            .markup => |s| s.length() > 0,
             .array => |a| a.len > 0,
             .object => |o| o.count() > 0,
         };
@@ -357,17 +392,19 @@ pub const Value = union(enum) {
     }
 
     pub fn asInt(self: Value) i64 {
-        return switch (self) {
+        const v = if (self == .markup) Value.initString(self.markup) else self;
+        return switch (v) {
             .none, .undefined => 0,
             .bool => |b| if (b) @as(i64, 1) else @as(i64, 0),
             .int => |i| i,
-            .float => |f| @as(i64, @intFromFloat(f)),
+            .float => |f| floatToInt(f),
             .string => |s| blk: {
                 const slice = s.slice();
                 const parsed = std.fmt.parseInt(i64, slice, 10) catch break :blk @as(i64, 0);
                 break :blk parsed;
             },
             .array, .object => 0,
+            .markup => 0, // inalcanzable: se demota arriba
         };
     }
     pub fn as_int(self: Value) i64 {
@@ -378,7 +415,8 @@ pub const Value = union(enum) {
     }
 
     pub fn asFloat(self: Value) f64 {
-        return switch (self) {
+        const v = if (self == .markup) Value.initString(self.markup) else self;
+        return switch (v) {
             .none, .undefined => 0.0,
             .bool => |b| if (b) @as(f64, 1.0) else @as(f64, 0.0),
             .int => |i| @as(f64, @floatFromInt(i)),
@@ -389,6 +427,7 @@ pub const Value = union(enum) {
                 break :blk parsed;
             },
             .array, .object => 0.0,
+            .markup => 0.0, // inalcanzable: se demota arriba
         };
     }
     pub fn as_float(self: Value) f64 {
@@ -401,6 +440,7 @@ pub const Value = union(enum) {
     pub fn asString(self: Value) JinjaString {
         return switch (self) {
             .string => |s| s,
+            .markup => |s| s,
             .none => JinjaString.fromSlice("None"),
             .undefined => JinjaString.fromSlice("Undefined"),
             .bool => |b| if (b) JinjaString.fromSlice("True") else JinjaString.fromSlice("False"),
@@ -428,6 +468,7 @@ pub const Value = union(enum) {
             .int => |i| try std.fmt.allocPrint(allocator, "{d}", .{i}),
             .float => |f| try std.fmt.allocPrint(allocator, "{d}", .{f}),
             .string => |s| try s.strOwned(allocator),
+            .markup => |s| try s.strOwned(allocator),
             .array => |a| blk: {
                 var out: std.ArrayList(u8) = .empty;
                 try out.append(allocator, '[');
@@ -463,6 +504,10 @@ pub const Value = union(enum) {
 
     // ---- equality ----
     pub fn eql(self: Value, other: Value) bool {
+        // Markup y string comparan por bytes (Markup es str en Jinja).
+        if (self.isStringLike() and other.isStringLike()) {
+            return std.mem.eql(u8, self.asString().slice(), other.asString().slice());
+        }
         if (@as(std.meta.Tag(Value), self) != @as(std.meta.Tag(Value), other)) {
             // numeric cross-type equality
             if (self.isNumeric() and other.isNumeric()) {
@@ -477,6 +522,7 @@ pub const Value = union(enum) {
             .int => |i| i == other.int,
             .float => |f| f == other.float,
             .string => |s| std.mem.eql(u8, s.slice(), other.string.slice()),
+            .markup => |s| std.mem.eql(u8, s.slice(), other.markup.slice()),
             .array => |a| blk: {
                 const b = other.array;
                 if (a.len != b.len) break :blk false;
@@ -511,6 +557,7 @@ pub const Value = union(enum) {
     pub fn len(self: Value) usize {
         return switch (self) {
             .string => |s| s.length(),
+            .markup => |s| s.length(),
             .array => |a| a.len,
             .object => |o| o.count(),
             else => 0,
@@ -523,7 +570,8 @@ pub const Value = union(enum) {
     pub fn get(self: Value, key: anytype) ?Value {
         const K = @TypeOf(key);
         if (@typeInfo(K) == .int or @typeInfo(K) == .comptime_int) {
-            const idx: usize = if (key < 0) 0 else @intCast(key);
+            if (key < 0) return self.index(0);
+            const idx = std.math.cast(usize, key) orelse return null;
             return self.index(idx);
         }
         // strings / pointers coerce to the hashmap key type
@@ -538,20 +586,44 @@ pub const Value = union(enum) {
     pub fn index(self: Value, i: usize) ?Value {
         return switch (self) {
             .array => |a| if (i < a.len) a[i] else null,
+            .markup => |s| Value.initString(s).index(i),
             .string => |s| blk: {
                 const sl = s.slice();
-                if (i < sl.len) {
-                    var buf: [1]u8 = .{sl[i]};
-                    break :blk Value.initStringSlice(&buf);
-                }
+                // Vista sobre los datos de la propia cadena: un buffer local
+                // dejaría un puntero colgante al volver de esta función.
+                if (i < sl.len) break :blk Value.initStringSlice(sl[i .. i + 1]);
                 break :blk null;
             },
             else => null,
         };
     }
     pub fn atInt(self: Value, i: i64) ?Value {
-        const idx: usize = if (i < 0) 0 else @intCast(i);
+        if (i < 0) return self.index(0);
+        const idx = std.math.cast(usize, i) orelse return null;
         return self.index(idx);
+    }
+
+    /// Política ÚNICA de lectura de atributos (allowlist explícita):
+    ///
+    /// - Ningún nombre dunder (`__class__`, `__mro__`, `__subclasses__`,
+    ///   `__globals__`, `__builtins__`, `__len__`...) se resuelve, exista o no
+    ///   como clave: para leer una clave explícita está `obj['clave']`.
+    /// - `object`: solo claves propias del mapa.
+    /// - `array`/`string`: solo `length`.
+    /// - Cualquier otro tipo: nada.
+    ///
+    /// El parser no resuelve atributos (no hay reflexión en fase de
+    /// compilación); esta función es la única puerta en evaluación y la usan
+    /// tanto `obj.attr` como los filtros (`map`, `selectattr`).
+    pub fn getAttr(self: Value, name: []const u8) ?Value {
+        if (isDunderName(name)) return null;
+        return switch (self) {
+            .object => |o| o.get(name),
+            .array => |a| if (std.mem.eql(u8, name, "length")) Value.initInt(@intCast(a.len)) else null,
+            .string => |s| if (std.mem.eql(u8, name, "length")) Value.initInt(@intCast(s.length())) else null,
+            .markup => |s| if (std.mem.eql(u8, name, "length")) Value.initInt(@intCast(s.length())) else null,
+            else => null,
+        };
     }
 
     // ---- deinit ----
@@ -559,6 +631,7 @@ pub const Value = union(enum) {
         switch (self.*) {
             .none, .undefined, .bool, .int, .float => {},
             .string => |*s| s.deinit(allocator),
+            .markup => |*s| s.deinit(allocator),
             .array => |arr| {
                 for (arr) |*v| v.deinit(allocator);
                 if (arr.len > 0) allocator.free(arr);
@@ -577,6 +650,21 @@ pub const Value = union(enum) {
 
 // Aliases for the type name used by some callers
 pub const JinjaValue = Value;
+
+/// Nombres tipo `__class__`: nunca se resuelven como atributo.
+pub fn isDunderName(name: []const u8) bool {
+    return name.len >= 4 and std.mem.startsWith(u8, name, "__") and std.mem.endsWith(u8, name, "__");
+}
+
+/// Convierte un float a i64 solo cuando el valor cabe: `@intFromFloat` es
+/// illegal behavior con NaN, infinito o fuera de rango.
+pub fn floatToInt(f: f64) i64 {
+    const min: f64 = @floatFromInt(std.math.minInt(i64));
+    // maxInt se redondea a 2^63, que es justo el límite exclusivo.
+    const max: f64 = @floatFromInt(std.math.maxInt(i64));
+    if (f >= min and f < max) return @intFromFloat(f);
+    return 0;
+}
 
 // ---- tests ----
 test "value: basic construction" {
@@ -650,4 +738,32 @@ test "value: jinja string input marking" {
     try std.testing.expect(js.allPartsAreInput());
     const js2 = JinjaString.fromSlice("template");
     try std.testing.expect(!js2.allPartsAreInput());
+}
+
+fn indexThenClobberStack(v: Value) []const u8 {
+    const ch = v.index(1).?.string.value;
+    // Si `index` devolviera un buffer local, este relleno lo pisaría.
+    var junk: [512]u8 = undefined;
+    @memset(&junk, 0xAA);
+    std.mem.doNotOptimizeAway(junk);
+    return ch;
+}
+
+test "value: index de string es una vista válida (no un buffer de pila)" {
+    const v = Value.initStringSlice("hello");
+    try std.testing.expectEqualStrings("e", indexThenClobberStack(v));
+    try std.testing.expectEqual(@as(?Value, null), v.index(99));
+}
+
+test "value: markup es un tipo propio, no un flag" {
+    const m = Value.initMarkupSlice("<b>");
+    try std.testing.expect(m.isMarkup());
+    try std.testing.expect(!m.isString());
+    try std.testing.expect(m.isStringLike());
+    try std.testing.expectEqualStrings("<b>", m.asString().slice());
+    // En Jinja Markup es un str: comparan por bytes...
+    try std.testing.expect(m.eql(Value.initStringSlice("<b>")));
+    try std.testing.expect(!m.eql(Value.initStringSlice("<i>")));
+    // ...pero la marca no se propaga a operaciones de string.
+    try std.testing.expect(!m.demoteMarkup().isMarkup());
 }
