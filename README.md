@@ -1,8 +1,8 @@
 # zig-jinja
 
 Motor de plantillas Jinja2 en Zig, extraído como paquete independiente de
-[`zig-ai`](../zig-ai-clean) (`src/jinja/`). El código del motor se conserva
-idéntico al del proyecto original; aquí solo cambia el empaquetado.
+[`zig-ai`](../zig-ai-clean) (`src/jinja/`) y mantenido aquí de forma autónoma,
+con endurecimiento de seguridad propio (ver [Seguridad](#seguridad)).
 
 - **Zig:** 0.16.0 o superior.
 - **Dependencias:** ninguna fuera de la biblioteca estándar.
@@ -138,8 +138,9 @@ zig build run-hello    # Hola mundo!
 zig build run-chat     # render de un chat template minimalista
 ```
 
-Ambos ejemplos se compilan en CI, así que los fragmentos de este README no
-pueden romperse sin que la suite lo detecte.
+Ambos ejemplos se compilan en CI, así que el código de `examples/` no puede
+romperse sin que la suite lo detecte; los demás fragmentos del README son
+ilustrativos.
 
 ## Seguridad
 
@@ -160,7 +161,8 @@ El motor no expone capacidades del intérprete anfitrión:
   texto, atributo (con y sin comillas), `href`/`src` (bloquea `javascript:`,
   `data:`...), `<script>`, `<style>`, comentarios y nombres de atributo
   generados. `markup` es un tipo propio del sistema de valores (no un flag) y
-  solo lo producen `safe`/`e`, la captura de `set` y la salida de macros.
+  solo lo producen `safe`/`e`, `xmlattr`, la captura de `set`, la salida de
+  macros y el constructor explícito del host.
 - `xmlattr` valida los nombres de atributo (allowlist) y nunca emite event
   handlers; los valores se escapan como atributos.
 - No hay cargador de plantillas: `include`, `import` y `extends` se rechazan
@@ -202,12 +204,12 @@ recursos (`tests/robustness.zig`).
 ```sh
 zig build test                                      # Debug: 100/100
 zig build -Doptimize=ReleaseFast test                # optimizado
-zig fmt --check src tests test_units.zig build.zig   # formato
+zig fmt --check build.zig build.zig.zon src tests test_units.zig examples   # formato
 ```
 
 La suite es **completamente autocontenida: 100 tests, 0 omitidos**. Un único
-binario (`test_units.zig`) recoge los tests inline de los cinco ficheros del
-motor; otros cuatro consumen el módulo público como lo haría un proyecto externo:
+binario (`test_units.zig`) recoge los tests inline de los seis ficheros del
+motor; otros seis consumen el módulo público como lo haría un proyecto externo:
 
 - `tests/smoke.zig` — API pública.
 - `tests/fixtures_test.zig` — tres plantillas propias contra referencias de `jinja2`.
