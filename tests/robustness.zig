@@ -163,3 +163,51 @@ test "recuperación: un error de profundidad no corrompe el contexto" {
     defer allocator.free(out);
     try std.testing.expectEqualStrings("ok", out);
 }
+
+test "límites: presupuesto de salida" {
+    const allocator = std.testing.allocator;
+    var ctx = jinja.runtime.Context.init(allocator);
+    defer ctx.deinit();
+    ctx.limits.max_output_bytes = 100;
+    try std.testing.expectError(
+        error.ResourceLimit,
+        jinja.runtime.render(allocator, "{% for i in range(1000) %}xxxxxxxxxx{% endfor %}", &ctx),
+    );
+}
+
+test "límites: presupuesto de arena contra amplificación" {
+    const allocator = std.testing.allocator;
+    var ctx = jinja.runtime.Context.init(allocator);
+    defer ctx.deinit();
+    ctx.limits.max_arena_bytes = 64 * 1024;
+    // s ~ s duplica: 10 → ~10 MB, muy por encima del presupuesto.
+    try std.testing.expectError(
+        error.ResourceLimit,
+        jinja.runtime.render(
+            allocator,
+            "{% set s = 'abcdefghij' %}{% for i in range(20) %}{% set s = s ~ s %}{% endfor %}{{ s|length }}",
+            &ctx,
+        ),
+    );
+}
+
+test "límites: pasos de bucle" {
+    const allocator = std.testing.allocator;
+    var ctx = jinja.runtime.Context.init(allocator);
+    defer ctx.deinit();
+    ctx.limits.max_steps = 10;
+    try std.testing.expectError(
+        error.ResourceLimit,
+        jinja.runtime.render(allocator, "{% for i in range(100) %}x{% endfor %}", &ctx),
+    );
+}
+
+test "límites: el host puede ampliarlos" {
+    const allocator = std.testing.allocator;
+    var ctx = jinja.runtime.Context.init(allocator);
+    defer ctx.deinit();
+    ctx.limits.max_steps = 10_000;
+    const out = try jinja.runtime.render(allocator, "{% for i in range(100) %}x{% endfor %}", &ctx);
+    defer allocator.free(out);
+    try std.testing.expectEqual(@as(usize, 100), out.len);
+}

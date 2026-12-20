@@ -2,7 +2,7 @@
     // Nombre por defecto que usarán los paquetes que dependan de este.
     // En código: `@import("jinja")`; en build.zig: `b.addModule("jinja", ...)`.
     .name = .jinja,
-    .version = "0.2.0",
+    .version = "0.2.1",
     // Identificador global único de este paquete. Generado al crear el
     // paquete; no cambiar nunca para una misma línea de desarrollo.
     .fingerprint = 0xb46014b1f872b505, // Changing this has security and trust implications.

@@ -45,8 +45,8 @@ Para una versión publicada, sustituye `.path` por el tarball del tag y su hash:
 ```zig
 .dependencies = .{
     .jinja = .{
-        .url = "https://github.com/samooth/zig-jinja/archive/refs/tags/v0.2.0.tar.gz",
-        .hash = "jinja-0.2.0-BbVy-J9wBACfE96cEa9JT5cGcaWbao56XOZqMHOKMKyr",
+        .url = "https://github.com/samooth/zig-jinja/archive/refs/tags/v0.2.1.tar.gz",
+        .hash = "COPIA_AQUI_EL_HASH",
     },
 },
 ```
@@ -54,7 +54,7 @@ Para una versión publicada, sustituye `.path` por el tarball del tag y su hash:
 Para obtener el hash en tu propio proyecto (y añadirlo a tu `build.zig.zon`):
 
 ```sh
-zig fetch --save https://github.com/samooth/zig-jinja/archive/refs/tags/v0.2.0.tar.gz
+zig fetch --save https://github.com/samooth/zig-jinja/archive/refs/tags/v0.2.1.tar.gz
 ```
 
 La dependencia `.path` de arriba es útil para desarrollar contra un checkout
@@ -115,6 +115,7 @@ correcto para chat templates):
 
 ```zig
 ctx.autoescape = .html; // escapa por contexto: texto, atributo, URL, script, style
+ctx.limits.max_steps = 100_000; // presupuestos por render (salida, arena, pasos)
 ```
 
 ## API
@@ -125,7 +126,7 @@ const jinja = @import("jinja");
 jinja.lexer;    // tokenize, Token (line/column/loc/keyword), keywords, LexerResult...
 jinja.parser;   // parse, parseTokens, Node, Kind, ParseResult...
 jinja.value;    // Value, JinjaString, Part, operadores...
-jinja.runtime;  // Context, Environment, render, renderAst, execute...
+jinja.runtime;  // Context, Limits, Environment, render, renderAst, execute...
 jinja.builtins; // applyFilter, runTest...
 jinja.escape;   // Autoescape, HtmlContext, escapeHtml, sanitizeUrl...
 ```
@@ -196,18 +197,21 @@ re-evalúa el texto que produce el render.
 
 Ante plantillas hostiles el motor tampoco hace panic: la aritmética entera
 comprueba overflow, los casts de float/enteros están guardados, el anidamiento
-y la recursión de macros tienen cota, y `range()`/`indent()` tienen topes de
-recursos (`tests/robustness.zig`).
+y la recursión de macros tienen cota, y cada render tiene presupuestos de
+salida, memoria de arena y pasos (`Context.limits`, ampliables por el host),
+además de topes en `range()`/`indent()` (`tests/robustness.zig`). Un fuzz
+determinista con semilla fija cubre plantillas, bytes aleatorios y el estado
+HTML (`tests/fuzz.zig`).
 
 ## Tests
 
 ```sh
-zig build test                                      # Debug: 100/100
+zig build test                                      # Debug: 108/108
 zig build -Doptimize=ReleaseFast test                # optimizado
 zig fmt --check build.zig build.zig.zon src tests test_units.zig examples   # formato
 ```
 
-La suite es **completamente autocontenida: 100 tests, 0 omitidos**. Un único
+La suite es **completamente autocontenida: 108 tests, 0 omitidos**. Un único
 binario (`test_units.zig`) recoge los tests inline de los seis ficheros del
 motor; otros seis consumen el módulo público como lo haría un proyecto externo:
 
@@ -217,6 +221,7 @@ motor; otros seis consumen el módulo público como lo haría un proyecto extern
 - `tests/security.zig` — frontera de objetos/atributos y anti-SSTI.
 - `tests/robustness.zig` — entradas hostiles: overflow, casts, profundidad y recursos.
 - `tests/escaping.zig` — autoescape HTML opt-in, `markup` y `xmlattr`.
+- `tests/fuzz.zig` — fuzz determinista: fragmentos y gramática de plantillas, bytes aleatorios y la máquina de estados HTML.
 
 Las plantillas y referencias están embebidas con `@embedFile` en
 `tests/fixtures/`; no hay rutas absolutas ni tests que se omitan. Origen y

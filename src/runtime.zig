@@ -27,7 +27,20 @@ pub const RuntimeError = error{
     DivisionByZero,
     InvalidOperation,
     RecursionLimit,
+    ResourceLimit,
     OutOfMemory,
+};
+
+/// Topes de recursos de un render. Ajustables por contexto
+/// (`ctx.limits.max_steps = ...`); los valores por defecto acotan plantillas
+/// hostiles sin molestar a chat templates normales.
+pub const Limits = struct {
+    /// Bytes acumulados en el buffer de salida de cada scope.
+    max_output_bytes: usize = 16 * 1024 * 1024,
+    /// Bytes reservados en la arena de evaluación del render.
+    max_arena_bytes: usize = 64 * 1024 * 1024,
+    /// Iteraciones de bucle y llamadas a macro de todo el render.
+    max_steps: usize = 1_000_000,
 };
 
 /// A macro definition: the `macro_stmt` node that holds it.
@@ -59,6 +72,12 @@ pub const Context = struct {
     autoescape: esc.Autoescape = .off,
     /// Estado del marcado HTML cuando `autoescape == .html`.
     html: esc.HtmlContext = .{},
+    /// Topes de recursos del render.
+    limits: Limits = .{},
+    /// Bytes ya emitidos en este buffer (para `max_output_bytes`).
+    output_bytes: usize = 0,
+    /// Contador compartido de pasos del render; null fuera de `renderAst`.
+    steps: ?*usize = null,
 
     pub fn init(allocator: std.mem.Allocator) Context {
         var ctx = Context{
@@ -156,6 +175,7 @@ pub const Context = struct {
     }
 
     pub fn appendOutput(self: *Context, s: []const u8) !void {
+        try self.reserveOutput(s.len);
         try self.output.appendSlice(self.allocator, s);
         // Marcado de confianza: mantiene el estado del contexto HTML.
         if (self.autoescape == .html) self.html.feed(s);
@@ -163,7 +183,21 @@ pub const Context = struct {
 
     /// Añade texto ya escapado: es dato inerte, no altera el estado HTML.
     pub fn appendEscaped(self: *Context, s: []const u8) !void {
+        try self.reserveOutput(s.len);
         try self.output.appendSlice(self.allocator, s);
+    }
+
+    fn reserveOutput(self: *Context, n: usize) RuntimeError!void {
+        if (n > self.limits.max_output_bytes -| self.output_bytes) return error.ResourceLimit;
+        self.output_bytes += n;
+    }
+
+    /// Cuenta un paso del render (iteración de bucle, llamada a macro).
+    pub fn step(self: *Context) RuntimeError!void {
+        if (self.steps) |steps| {
+            if (steps.* >= self.limits.max_steps) return error.ResourceLimit;
+            steps.* += 1;
+        }
     }
 };
 
@@ -201,6 +235,10 @@ fn isOutputNode(node: *Node) bool {
 }
 
 /// Execute a node and return its value.
+///
+/// No aplica los presupuestos de `render`/`renderAst`: si ejecutas AST de
+/// plantillas no confiables directamente, configura tu propio allocator con
+/// límite. Para el camino normal usa `renderAst`.
 pub fn execute(allocator: std.mem.Allocator, node: *Node, ctx: *Context) RuntimeError!Value {
     return executeNode(allocator, node, ctx);
 }
@@ -337,6 +375,8 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
             child_ctx.eval_depth = ctx.eval_depth;
             child_ctx.autoescape = ctx.autoescape;
             child_ctx.html = ctx.html;
+            child_ctx.limits = ctx.limits;
+            child_ctx.steps = ctx.steps;
             defer child_ctx.deinit();
 
             const items = valueToSlice(iterable);
@@ -353,6 +393,7 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
                 return .none;
             }
             for (items, 0..) |item, idx| {
+                try ctx.step();
                 // Bind loop variable(s)
                 try bindLoopVar(allocator, &child_ctx, node.loopvar, item);
                 // Loop object
@@ -379,6 +420,7 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
                 try child_ctx.set("loop", .undefined);
                 try ctx.appendOutput(child_ctx.output.items);
                 child_ctx.output.clearRetainingCapacity();
+                child_ctx.output_bytes = 0;
             }
             return .none;
         },
@@ -396,6 +438,8 @@ fn executeNode(allocator: std.mem.Allocator, node: *Node, ctx: *Context) Runtime
                 cap_ctx.eval_depth = ctx.eval_depth;
                 cap_ctx.autoescape = ctx.autoescape;
                 cap_ctx.html = ctx.html;
+                cap_ctx.limits = ctx.limits;
+                cap_ctx.steps = ctx.steps;
                 defer {
                     cap_ctx.env.deinit();
                     cap_ctx.globals.deinit();
@@ -1045,6 +1089,9 @@ fn callMacro(allocator: std.mem.Allocator, macro_def: MacroDef, arg_nodes: []con
     macro_ctx.parent = caller_ctx;
     macro_ctx.current_time = caller_ctx.current_time;
     macro_ctx.autoescape = caller_ctx.autoescape;
+    macro_ctx.limits = caller_ctx.limits;
+    macro_ctx.steps = caller_ctx.steps;
+    try caller_ctx.step();
     // Hereda la profundidad: una macro que se llama a sí misma agota el
     // límite en vez de desbordar la pila.
     macro_ctx.eval_depth = caller_ctx.eval_depth;
@@ -1429,6 +1476,69 @@ pub fn render(allocator: std.mem.Allocator, source: []const u8, ctx: *Context) !
 /// Las variables y macros creadas por la plantilla viven en un scope hijo:
 /// `ctx` no se contamina entre renders (igual que Jinja, que crea un contexto
 /// por render).
+/// Allocator que impone un presupuesto acumulado de bytes sobre la arena del
+/// render. La arena no libera hasta el final, así que los bytes reservados son
+/// una cota superior fiel de la memoria viva.
+const BudgetAllocator = struct {
+    child: std.mem.Allocator,
+    used: usize = 0,
+    limit: usize,
+    exhausted: bool = false,
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
+        if (len > self.limit -| self.used) {
+            self.exhausted = true;
+            return null;
+        }
+        const result = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.used += len;
+        return result;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
+        const grow = new_len -| memory.len;
+        if (grow > self.limit -| self.used) {
+            self.exhausted = true;
+            return false;
+        }
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.used += grow;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
+        const grow = new_len -| memory.len;
+        if (grow > self.limit -| self.used) {
+            self.exhausted = true;
+            return null;
+        }
+        const result = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.used += grow;
+        return result;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+
+    fn allocator(self: *BudgetAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn limitReached(self: *const BudgetAllocator) bool {
+        return self.exhausted;
+    }
+};
+
 pub fn renderAst(allocator: std.mem.Allocator, root: *Node, ctx: *Context) ![]const u8 {
     ctx.output.clearRetainingCapacity();
     // El dag de evaluación produce strings temporales (concatenaciones,
@@ -1439,14 +1549,23 @@ pub fn renderAst(allocator: std.mem.Allocator, root: *Node, ctx: *Context) ![]co
     // allocator del llamador, que es el único dueño de lo que se devuelve.
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
+    // Presupuesto acumulado: una plantilla hostil no puede amplificar
+    // (`s ~ s` en bucle) más allá de `max_arena_bytes`.
+    var budget = BudgetAllocator{ .child = arena.allocator(), .limit = ctx.limits.max_arena_bytes };
+    var steps: usize = 0;
     var scope = Context.init(allocator);
     scope.parent = ctx;
     scope.current_time = ctx.current_time;
     // El modo de escapado es configuración del render; el estado HTML
     // empieza limpio en cada plantilla.
     scope.autoescape = ctx.autoescape;
+    scope.limits = ctx.limits;
+    scope.steps = &steps;
     defer scope.deinit();
-    _ = try executeNode(arena.allocator(), root, &scope);
+    _ = executeNode(budget.allocator(), root, &scope) catch |err| {
+        if (err == error.OutOfMemory and budget.limitReached()) return error.ResourceLimit;
+        return err;
+    };
     try ctx.output.appendSlice(allocator, scope.output.items);
     return try allocator.dupe(u8, scope.output.items);
 }
